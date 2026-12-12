@@ -1,0 +1,127 @@
+name: Criar versão LITE do mod
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release com os pacotes originais"
+        default: "Latest"
+
+permissions:
+  contents: write
+
+jobs:
+  lite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 1 - Instalar ferramentas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg p7zip-full python3-pil
+
+      - name: 2 - Checagem rapida das ferramentas (falha logo se faltar algo)
+        run: |
+          set -e
+          test -f optimize.py || { echo "::error::optimize.py nao esta na raiz do repositorio"; exit 1; }
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libvorbis || { echo "::error::ffmpeg sem libvorbis"; exit 1; }
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264 || { echo "::error::ffmpeg sem libx264"; exit 1; }
+          command -v 7z >/dev/null || { echo "::error::7z nao instalado"; exit 1; }
+          python3 -c "from PIL import features; assert features.check('webp'), 'Pillow sem WEBP'"
+          echo "ferramentas ok"
+
+      - name: 3 - Mini teste do optimize.py (amostra de 10 segundos)
+        run: |
+          set -e
+          T=/tmp/amostra/mod/contents/A
+          mkdir -p $T/songs $T/videos $T/images
+          ffmpeg -v error -y -f lavfi -i "anoisesrc=d=10:c=pink:r=44100" -ac 2 -c:a libvorbis -b:a 256k $T/songs/Inst.ogg
+          ffmpeg -v error -y -f lavfi -i "testsrc2=size=1920x1080:rate=30:duration=3" -f lavfi -i "sine=duration=3" -c:v libx264 -crf 18 -c:a aac -shortest $T/videos/v.mp4
+          python3 - <<'PY'
+          import os
+          from PIL import Image
+          im = Image.frombytes('RGBA', (1500, 1500), os.urandom(1500*1500*4))
+          im.save('/tmp/amostra/mod/contents/A/images/atlas.webp', lossless=True)
+          PY
+          B_OGG=$(stat -c %s $T/songs/Inst.ogg); B_MP4=$(stat -c %s $T/videos/v.mp4); B_WEBP=$(stat -c %s $T/images/atlas.webp)
+          python3 optimize.py /tmp/amostra/mod
+          A_OGG=$(stat -c %s $T/songs/Inst.ogg); A_MP4=$(stat -c %s $T/videos/v.mp4); A_WEBP=$(stat -c %s $T/images/atlas.webp)
+          echo "ogg $B_OGG -> $A_OGG | mp4 $B_MP4 -> $A_MP4 | webp $B_WEBP -> $A_WEBP"
+          [ "$A_OGG" -lt "$B_OGG" ] || { echo "::error::teste: ogg nao diminuiu"; exit 1; }
+          [ "$A_MP4" -lt "$B_MP4" ] || { echo "::error::teste: mp4 nao diminuiu"; exit 1; }
+          [ "$A_WEBP" -lt "$B_WEBP" ] || { echo "::error::teste: webp nao diminuiu"; exit 1; }
+          H=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 $T/videos/v.mp4)
+          [ "$H" = "480" ] || { echo "::error::teste: altura do video = $H"; exit 1; }
+          python3 -c "from PIL import Image; assert Image.open('$T/images/atlas.webp').size == (1500,1500), 'dimensao do webp mudou'"
+          echo "mini teste ok"
+
+      - name: 4 - Baixar os pacotes originais da release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir work
+          cd work
+          gh release download "${{ inputs.tag }}" --repo "${{ github.repository }}" -p '*.7z' -p '*.7z.*'
+          ls -la
+
+      - name: 5 - Renomear os pacotes para .001 .002 .003
+        run: |
+          set -e
+          cd work
+          mapfile -t partes < <(ls | sort -V)
+          echo "Pacotes encontrados (na ordem): ${partes[*]}"
+          [ "${#partes[@]}" -ge 1 ] || { echo "::error::nenhum pacote baixado"; exit 1; }
+          i=1
+          for f in "${partes[@]}"; do
+            novo=$(printf 'mod.7z.%03d' "$i")
+            mv "$f" "$novo"
+            echo "  $f -> $novo"
+            i=$((i+1))
+          done
+          sig=$(head -c 6 mod.7z.001 | od -An -tx1 | tr -d ' \n')
+          if [ "$sig" != "377abcaf271c" ]; then
+            echo "::error::mod.7z.001 nao parece ser o primeiro volume (assinatura $sig). Confira a ordem/nome dos pacotes na release."
+            exit 1
+          fi
+          7z l mod.7z.001 > /dev/null || { echo "::error::7z nao conseguiu abrir o conjunto de partes (falta alguma parte?)"; exit 1; }
+          echo "partes ok"
+          ls -la
+
+      - name: 6 - Extrair
+        run: |
+          set -e
+          cd work
+          7z x -y mod.7z.001 -o../mod -bso0 -bsp0
+          rm -f mod.7z.*
+          test -d ../mod/unofficial-windows-hotfix4b || { echo "::error::pasta unofficial-windows-hotfix4b nao apareceu"; ls ../mod; exit 1; }
+          du -sh ../mod
+
+      - name: 7 - Otimizar (audio, video e imagens)
+        run: python3 optimize.py mod/unofficial-windows-hotfix4b
+
+      - name: 8 - Empacotar
+        run: |
+          set -e
+          cd mod
+          test -f unofficial-windows-hotfix4b/"Vs Sonic.exe" || { echo "::error::Vs Sonic.exe sumiu"; exit 1; }
+          7z a -t7z -mx=1 -bso0 -bsp0 VsSonicEXE-LITE.7z unofficial-windows-hotfix4b
+          TAM=$(stat -c %s VsSonicEXE-LITE.7z)
+          echo "tamanho: $TAM bytes"
+          if [ "$TAM" -gt 1950000000 ]; then
+            echo "Maior que o limite de 2 GB do GitHub, dividindo em partes"
+            rm -f VsSonicEXE-LITE.7z
+            7z a -t7z -mx=1 -bso0 -bsp0 -v1900m VsSonicEXE-LITE.7z unofficial-windows-hotfix4b
+          fi
+          ls -la VsSonicEXE-LITE.7z*
+
+      - name: 9 - Publicar a release com o link de download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "lite-${{ github.run_number }}" mod/VsSonicEXE-LITE.7z* \
+            --repo "${{ github.repository }}" \
+            --title "Vs Sonic.exe Unofficial LITE" \
+            --notes "Versao lite: audio, video e imagens reduzidos. XML, JSON, exe e dimensoes das imagens nao foram alterados."
